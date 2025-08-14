@@ -1,0 +1,387 @@
+// 📦 Gestor financiero personal — Esquema inicial (Prisma + Postgres)
+// ---------------------------------------------------------------
+// Objetivo: cubrir cuentas (activos/pasivos), tarjetas de crédito con ciclo de corte,
+// compras normales y a meses (MSI), presupuestos, transacciones recurrentes y estados de cuenta.
+// Diseño contable de doble partida con un "Journal" (asiento) y "LedgerEntry" (apuntes).
+// Importes en unidades mínimas (centavos) para evitar errores de redondeo.
+// 
+// Notas clave:
+// - Una tarjeta de crédito es una cuenta de tipo LIABILITY (pasivo).
+// - Un pago de tarjeta es una TRANSFERENCIA: salida de un activo (cuenta bancaria)
+//   contra reducción del pasivo (tarjeta), NO es gasto.
+// - Las categorías se modelan como cuentas de tipo EXPENSE/INCOME. (Puedes pre-crear
+//   un catálogo de categorías como cuentas de gasto.)
+// - Compras a meses: tabla InstallmentPlan + InstallmentCharge. Puedes reconocer
+//   el gasto "por mensualidad" (PER_INSTALLMENT) o "todo al inicio" (UPFRONT).
+// - Recurrentes: RRULE (iCal) + plantilla de asiento para autogenerar.
+// - Estados de cuenta de tarjeta: Statement + StatementLine para agrupar asientos.
+// - Multi-moneda opcional por apunte (LedgerEntry.currencyCode + fxRate).
+// 
+// Recomendado: Postgres para producción. SQLite para desarrollo local rápido.
+
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url = "file:./dev.db"
+}
+
+// -------------------------------
+// enums
+// -------------------------------
+
+enum AccountKind {
+  ASSET
+  LIABILITY
+  INCOME
+  EXPENSE
+  EQUITY
+}
+
+enum AccountSubType {
+  CHECKING
+  SAVINGS
+  CASH
+  CREDIT_CARD
+  LOAN
+  WALLET
+  INVESTMENT
+  OTHER
+}
+
+enum CardNetwork {
+  VISA
+  MASTERCARD
+  AMEX
+  OTHER
+}
+
+enum JournalKind {
+  NORMAL
+  TRANSFER
+  STATEMENT_PAYMENT
+  FEE
+  INTEREST
+  ADJUSTMENT
+}
+
+enum InstallmentRecognition {
+  UPFRONT
+  PER_INSTALLMENT
+}
+
+enum InstallmentStatus {
+  ACTIVE
+  PAUSED
+  COMPLETED
+  CANCELLED
+}
+
+enum ChargeStatus {
+  PENDING
+  POSTED
+  SKIPPED
+}
+
+// -------------------------------
+// modelos
+// -------------------------------
+
+model User {
+  id               String            @id @default(uuid())
+  email            String?           @unique
+  name             String?
+  baseCurrency     String            @default("MXN")
+  createdAt        DateTime          @default(now())
+  // relaciones
+  accounts         Account[]
+  journals         Journal[] //Transferencias
+  budgets          Budget[] //Presupuestos
+  installmentPlans InstallmentPlan[] //Planes a meses sin intereses
+  recurringRules   RecurringRule[] //
+  templates        TemplateJournal[]
+}
+
+model Account {
+  id                  String                @id @default(uuid())
+  user                User                  @relation(fields: [userId], references: [id])
+  userId              String
+  name                String
+  kind                AccountKind
+  subType             AccountSubType?
+  currencyCode        String                @default("MXN")
+  institution         String?
+  numberLast4         String?
+  isArchived          Boolean               @default(false)
+  createdAt           DateTime              @default(now())
+  updatedAt           DateTime              @updatedAt
+  // relaciones
+  creditCard          CreditCardMetadata?
+  entries             LedgerEntry[]
+  budgets             Budget[]
+  statements          Statement[]
+  InstallmentPlan     InstallmentPlan[]
+  TemplateJournalLine TemplateJournalLine[]
+
+  @@index([userId])
+}
+
+model CreditCardMetadata {
+  id                 String       @id @default(uuid())
+  account            Account      @relation(fields: [accountId], references: [id])
+  accountId          String       @unique
+  network            CardNetwork?
+  creditLimitMinor   Int?
+  statementCutoffDay Int // 1-31 (día de corte)
+  paymentDueDay      Int // 1-31 (día de pago)
+  graceDays          Int?
+  issuer             String?
+}
+
+model Merchant {
+  id              String            @id @default(uuid())
+  name            String
+  mcc             String?
+  normalizedName  String?           @unique
+  journals        Journal[]
+  InstallmentPlan InstallmentPlan[]
+  TemplateJournal TemplateJournal[]
+}
+
+model Journal {
+  id                String              @id @default(uuid())
+  user              User                @relation(fields: [userId], references: [id])
+  userId            String
+  bookedAt          DateTime // fecha contable
+  description       String?
+  kind              JournalKind         @default(NORMAL)
+  externalRef       String?
+  merchant          Merchant?           @relation(fields: [merchantId], references: [id])
+  merchantId        String?
+  currencyCode      String              @default("MXN")
+  createdAt         DateTime            @default(now())
+  // relaciones
+  entries           LedgerEntry[]
+  installmentPlan   InstallmentPlan?
+  statementLine     StatementLine?
+  JournalTag        JournalTag[]
+  InstallmentCharge InstallmentCharge[]
+
+  @@index([userId, bookedAt])
+}
+
+model LedgerEntry {
+  id           String   @id @default(uuid())
+  journal      Journal  @relation(fields: [journalId], references: [id])
+  journalId    String
+  account      Account  @relation(fields: [accountId], references: [id])
+  accountId    String
+  // Monto en centavos. Convención: DEBITO = positivo, CREDITO = negativo.
+  amountMinor  Int
+  memo         String?
+  // Multi-moneda por apunte (opcional). Si no se indica, hereda de Journal.
+  currencyCode String?
+  fxRate       Int? // unidades de currency(journal) por unidad de currency(entry)
+  createdAt    DateTime @default(now())
+
+  @@index([accountId])
+  @@index([journalId])
+}
+
+model Tag {
+  id       String       @id @default(uuid())
+  name     String       @unique
+  journals JournalTag[]
+}
+
+model JournalTag {
+  journal   Journal @relation(fields: [journalId], references: [id])
+  journalId String
+  tag       Tag     @relation(fields: [tagId], references: [id])
+  tagId     String
+
+  @@id([journalId, tagId])
+}
+
+model InstallmentPlan {
+  id                        String                 @id @default(uuid())
+  user                      User                   @relation(fields: [userId], references: [id])
+  userId                    String
+  cardAccount               Account                @relation(fields: [cardAccountId], references: [id])
+  cardAccountId             String
+  purchaseJournal           Journal?               @relation(fields: [purchaseJournalId], references: [id])
+  purchaseJournalId         String?                @unique
+  merchant                  Merchant?              @relation(fields: [merchantId], references: [id])
+  merchantId                String?
+  startDate                 DateTime
+  months                    Int
+  totalAmountMinor          Int
+  amountPerInstallmentMinor Int
+  interestRate              Int?
+  recognition               InstallmentRecognition @default(PER_INSTALLMENT)
+  status                    InstallmentStatus      @default(ACTIVE)
+  notes                     String?
+  charges                   InstallmentCharge[]
+  createdAt                 DateTime               @default(now())
+
+  @@index([cardAccountId])
+  @@index([startDate])
+}
+
+model InstallmentCharge {
+  id              String          @id @default(uuid())
+  plan            InstallmentPlan @relation(fields: [planId], references: [id])
+  planId          String
+  sequenceNumber  Int
+  dueDate         DateTime
+  principalMinor  Int
+  interestMinor   Int             @default(0)
+  postedJournal   Journal?        @relation(fields: [postedJournalId], references: [id])
+  postedJournalId String?
+  status          ChargeStatus    @default(PENDING)
+
+  @@unique([planId, sequenceNumber])
+  @@index([dueDate])
+}
+
+model RecurringRule {
+  id         String          @id @default(uuid())
+  user       User            @relation(fields: [userId], references: [id])
+  userId     String
+  name       String
+  rrule      String // iCal RRULE, p.ej: FREQ=MONTHLY;BYMONTHDAY=28
+  template   TemplateJournal @relation(fields: [templateId], references: [id])
+  templateId String
+  startsOn   DateTime?
+  endsOn     DateTime?
+  isActive   Boolean         @default(true)
+  lastRunAt  DateTime?
+}
+
+model TemplateJournal {
+  id            String                @id @default(uuid())
+  user          User                  @relation(fields: [userId], references: [id])
+  userId        String
+  description   String?
+  merchant      Merchant?             @relation(fields: [merchantId], references: [id])
+  merchantId    String?
+  currencyCode  String                @default("MXN")
+  lines         TemplateJournalLine[]
+  RecurringRule RecurringRule[]
+}
+
+model TemplateJournalLine {
+  id          String          @id @default(uuid())
+  template    TemplateJournal @relation(fields: [templateId], references: [id])
+  templateId  String
+  account     Account         @relation(fields: [accountId], references: [id])
+  accountId   String
+  amountMinor Int
+  memo        String?
+}
+
+model Budget {
+  id          String   @id @default(uuid())
+  user        User     @relation(fields: [userId], references: [id])
+  userId      String
+  month       DateTime // usar primer día del mes
+  account     Account  @relation(fields: [accountId], references: [id])
+  accountId   String // Debe ser cuenta de tipo EXPENSE
+  amountMinor Int
+
+  @@unique([userId, month, accountId])
+}
+
+model Statement {
+  id                    String          @id @default(uuid())
+  card                  Account         @relation(fields: [cardAccountId], references: [id])
+  cardAccountId         String
+  periodStart           DateTime
+  periodEnd             DateTime
+  closingDate           DateTime
+  dueDate               DateTime
+  statementBalanceMinor Int
+  minimumPaymentMinor   Int
+  generatedAt           DateTime        @default(now())
+  lines                 StatementLine[]
+
+  @@index([cardAccountId, closingDate])
+}
+
+model StatementLine {
+  id          String    @id @default(uuid())
+  statement   Statement @relation(fields: [statementId], references: [id])
+  statementId String
+  journal     Journal   @relation(fields: [journalId], references: [id])
+  journalId   String
+
+  @@unique([journalId])
+}
+
+// -------------------------------
+// Vistas/consultas útiles (SQL de referencia)
+// -------------------------------
+// 1) Saldos por cuenta (deberás crearlo como VIEW en Postgres; Prisma no genera vistas)
+// SELECT account_id,
+//        SUM(amount_minor) AS balance_minor
+// FROM   ledgerentry
+// GROUP  BY account_id;
+// Nota: Por convención, activos positivos = saldo deudor; tarjetas (pasivo) tenderán a saldo negativo.
+// En la UI puedes normalizar (mostrar ABS o invertir signo para pasivos).
+//
+// 2) Próximos cargos de MSI (siguientes 60 días)
+// SELECT ic.*
+// FROM   installmentcharge ic
+// WHERE  ic.status = 'PENDING'
+//   AND  ic.duedate >= NOW()
+//   AND  ic.duedate < NOW() + INTERVAL '60 days'
+// ORDER BY ic.duedate;
+//
+// 3) Total a pagar por tarjeta en el próximo vencimiento (si ya generaste Statement)
+// SELECT s.card_account_id,
+//        s.due_date,
+//        s.statement_balance_minor,
+//        s.minimum_payment_minor
+// FROM   statement s
+// WHERE  s.due_date >= NOW()::date
+// ORDER BY s.due_date;
+
+// -------------------------------
+// Buenas prácticas
+// -------------------------------
+// - Asegura balance 0 por Journal: SUM(entries.amountMinor) = 0.
+//   Prisma no puede expresar esta restricción directamente; agrega un trigger SQL en Postgres.
+// - Usa transacciones al crear Journal + LedgerEntries.
+// - Precrea catálogo de cuentas EXPENSE/INCOME (categorías) y ocúltalas de la pantalla de "cuentas".
+// - Para MSI sin intereses, usa recognition = PER_INSTALLMENT y genera cada mes el asiento:
+//   DEBITO: Gasto categoría  / CREDITO: Tarjeta (LIABILITY) por el monto de la mensualidad.
+//   Para reconocimiento al inicio (UPFRONT), registra el gasto completo y opcionalmente
+//   usa una cuenta "Diferidos" para reflejar consumo mes a mes si lo prefieres.
+// - Pagos de tarjeta: Journal.kind = STATEMENT_PAYMENT o TRANSFER.
+//
+// -------------------------------
+// Semilla mínima sugerida (pseudo)
+// -------------------------------
+// User: { baseCurrency: 'MXN' }
+// Accounts (ASSET): 'BBVA Nómina', 'Efectivo'
+// Account (LIABILITY/CREDIT_CARD): 'Tarjeta Citibanamex'
+// Accounts (EXPENSE): 'Comida', 'Transporte', 'Suscripciones', 'Salud', 'Vivienda'
+// Accounts (INCOME): 'Salario', 'Otros ingresos'
+// Merchant: 'Amazon', 'Netflix', etc.
+//
+// -------------------------------
+// Próximos pasos
+// -------------------------------
+// 1) Ejecuta: npx prisma init --datasource-provider postgresql
+// 2) Pega este esquema en schema.prisma y configura DATABASE_URL.
+// 3) Migración: npx prisma migrate dev --name init
+// 4) (Opcional) Semilla: usa prisma/seed.ts para crear catálogo de categorías (gastos/ingresos).
+// 5) Endpoints/API: crea rutas para
+//    - Crear asiento (Journal + LedgerEntries)
+//    - Alta de cuenta (y metadatos de tarjeta)
+//    - Crear plan MSI y autogenerar InstallmentCharge mensuales
+//    - Generar Statement desde rango de fechas de corte
+//    - Listar próximos pagos (InstallmentCharge.PENDING y Statement.dueDate)
